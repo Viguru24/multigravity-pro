@@ -3,7 +3,9 @@ $ErrorActionPreference = "Stop"
 $REPO = "Pulkit7070/multigravity-pro"
 $BRANCH = "main"
 $RAW = "https://raw.githubusercontent.com/$REPO/$BRANCH"
-$INSTALL_DIR = "$env:USERPROFILE\.local\bin"
+$realVolatile = Get-ItemProperty -Path "HKCU:\Volatile Environment" -ErrorAction SilentlyContinue
+$realHome = if ($realVolatile.USERPROFILE) { $realVolatile.USERPROFILE } else { [Environment]::GetFolderPath("UserProfile") }
+$INSTALL_DIR = "$realHome\.local\bin"
 
 function Write-Step ($message) {
     Write-Host "  -> $message"
@@ -48,6 +50,20 @@ if ((Test-Path $localScript) -and ($PSScriptRoot -ne $INSTALL_DIR)) {
         [System.IO.File]::WriteAllText("$INSTALL_DIR\multigravity.ps1", $scriptContent.Content, [System.Text.Encoding]::UTF8)
     } catch {
         Abort "Failed to download multigravity.ps1: $_"
+    }
+}
+
+Write-Step "Installing multigravity-cred.ps1..."
+$localCredScript = Join-Path $PSScriptRoot "multigravity-cred.ps1"
+if ((Test-Path $localCredScript) -and ($PSScriptRoot -ne $INSTALL_DIR)) {
+    Copy-Item -Path $localCredScript -Destination "$INSTALL_DIR\multigravity-cred.ps1" -Force
+} else {
+    try {
+        $credContent = Invoke-WebRequest -Uri "$RAW/multigravity-cred.ps1" -UseBasicParsing -ErrorAction Stop
+        [System.IO.File]::WriteAllText("$INSTALL_DIR\multigravity-cred.ps1", $credContent.Content, [System.Text.Encoding]::UTF8)
+    } catch {
+        # Optional helper, don't abort if remote doesn't have it yet
+        Write-Warning "multigravity-cred.ps1 not found remotely: $_"
     }
 }
 

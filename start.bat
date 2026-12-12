@@ -53,6 +53,9 @@ echo               SELECT A PROFILE TO LAUNCH
 echo ======================================================
 echo.
 set "PDIR=%USERPROFILE%\AntigravityProfiles"
+if not exist "%PDIR%" (
+    for /f "tokens=2*" %%A in ('reg query "HKCU\Volatile Environment" /v USERPROFILE 2^>nul ^| findstr /i "USERPROFILE"') do set "PDIR=%%B\AntigravityProfiles"
+)
 if defined MULTIGRAVITY_HOME set "PDIR=%MULTIGRAVITY_HOME%"
 
 set /a count=0
@@ -194,6 +197,9 @@ goto menu
 
 :open_folder
 set "PDIR=%USERPROFILE%\AntigravityProfiles"
+if not exist "%PDIR%" (
+    for /f "tokens=2*" %%A in ('reg query "HKCU\Volatile Environment" /v USERPROFILE 2^>nul ^| findstr /i "USERPROFILE"') do set "PDIR=%%B\AntigravityProfiles"
+)
 if defined MULTIGRAVITY_HOME set "PDIR=%MULTIGRAVITY_HOME%"
 if not exist "%PDIR%" mkdir "%PDIR%"
 start explorer "%PDIR%"

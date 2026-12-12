@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
 Run multiple Antigravity IDE profiles at the same time.
 #>
@@ -17,30 +17,37 @@ param (
     [string[]]$ForwardArgs
 )
 
-$BASE = if ($env:MULTIGRAVITY_HOME) { $env:MULTIGRAVITY_HOME } else { "$env:USERPROFILE\AntigravityProfiles" }
+# Resolve real, immutable user paths from registry to prevent poisoning when running under an isolated profile session
+$script:RealVolatile = Get-ItemProperty -Path "HKCU:\Volatile Environment" -ErrorAction SilentlyContinue
+$script:RealHome = if ($script:RealVolatile.USERPROFILE) { $script:RealVolatile.USERPROFILE } else { [Environment]::GetFolderPath("UserProfile") }
+$script:RealLocal = if ($script:RealVolatile.LOCALAPPDATA) { $script:RealVolatile.LOCALAPPDATA } else { [Environment]::GetFolderPath("LocalApplicationData") }
+$script:RealAppData = if ($script:RealVolatile.APPDATA) { $script:RealVolatile.APPDATA } else { [Environment]::GetFolderPath("ApplicationData") }
+
+$realHome = $script:RealHome
+$BASE = if ($env:MULTIGRAVITY_HOME) { $env:MULTIGRAVITY_HOME } else { "$realHome\AntigravityProfiles" }
 
 function Find-Antigravity {
+    $realProg = "$([Environment]::GetFolderPath('ProgramFiles'))"
+    $realProgX86 = "$([Environment]::GetFolderPath('ProgramFilesX86'))"
     $paths = @(
-        "$env:LOCALAPPDATA\Programs\Antigravity\Antigravity.exe",
-        "$env:LOCALAPPDATA\Programs\Antigravity IDE\Antigravity IDE.exe",
-        "$env:PROGRAMFILES\Antigravity\Antigravity.exe",
-        "$env:PROGRAMFILES\Antigravity IDE\Antigravity IDE.exe",
-        "${env:ProgramFiles(x86)}\Antigravity\Antigravity.exe",
-        "${env:ProgramFiles(x86)}\Antigravity IDE\Antigravity IDE.exe"
+        "$($script:RealLocal)\Programs\antigravity\Antigravity.exe",
+        "$($script:RealLocal)\Programs\Antigravity\Antigravity.exe",
+        "$($script:RealLocal)\Programs\Antigravity IDE\Antigravity IDE.exe",
+        "$realProg\Antigravity\Antigravity.exe",
+        "$realProg\Antigravity IDE\Antigravity IDE.exe",
+        "$realProgX86\Antigravity\Antigravity.exe",
+        "$realProgX86\Antigravity IDE\Antigravity IDE.exe"
     )
     foreach ($p in $paths) {
         if (Test-Path $p) { return $p }
     }
     
-    # Try to find in PATH
+    # Try to find in PATH (only accept actual .exe binaries, NEVER .cmd wrappers like antigravity-ide.cmd)
     $exeCommand = Get-Command antigravity.exe -ErrorAction SilentlyContinue
-    if ($exeCommand) { return $exeCommand.Source }
+    if ($exeCommand -and $exeCommand.Source -like "*.exe") { return $exeCommand.Source }
 
     $exeCommandIde = Get-Command "antigravity ide.exe" -ErrorAction SilentlyContinue
-    if ($exeCommandIde) { return $exeCommandIde.Source }
-
-    $cmdCommand = Get-Command "antigravity-ide.cmd" -ErrorAction SilentlyContinue
-    if ($cmdCommand) { return $cmdCommand.Source }
+    if ($exeCommandIde -and $exeCommandIde.Source -like "*.exe") { return $exeCommandIde.Source }
     
     return $null
 }
@@ -48,11 +55,11 @@ function Find-Antigravity {
 $APP = if ($env:MULTIGRAVITY_APP) { $env:MULTIGRAVITY_APP } else { Find-Antigravity }
 
 function Get-DefaultUserDataDir {
-    return "$env:APPDATA\Antigravity"
+    return "$($script:RealAppData)\Antigravity"
 }
 
 function Get-DefaultExtensionsDir {
-    return "$env:USERPROFILE\.antigravity\extensions"
+    return "$($script:RealHome)\.antigravity\extensions"
 }
 
 function Get-TemplatesDir {
@@ -105,7 +112,7 @@ function Validate-Name {
 
 function Ensure-UserShellFolders {
     param($PROFILE_DIR)
-    $realUser = [Environment]::GetFolderPath("UserProfile")
+    $realUser = $script:RealHome
     $folders = @("Desktop", "Documents", "Downloads")
     foreach ($f in $folders) {
         $dest = Join-Path $PROFILE_DIR $f
@@ -165,6 +172,107 @@ function Invoke-CreateAuthOnlyProfile {
     }
 }
 
+function Resolve-ExistingProfileInstance {
+    param([string]$ProfileName, [string]$ProfileDir, [string]$UserDir)
+
+    $escapedDir = [Regex]::Escape($UserDir) + '(?:[\\"''\s]|$)'
+    $allProfileProcs = Get-CimInstance Win32_Process -Filter "Name LIKE 'Antigravity%'" -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.CommandLine -and
+            $_.CommandLine -match $escapedDir
+        }
+
+    if (-not $allProfileProcs) {
+        return $false
+    }
+
+    $mainProcs = @($allProfileProcs | Where-Object {
+        $_.CommandLine -notlike "*--type=*" -and $_.CommandLine -notlike "*--import=*"
+    })
+    $mainPids = @($mainProcs | ForEach-Object { [uint32]$_.ProcessId })
+
+    if ($mainPids.Count -gt 0) {
+        if (-not ("MgWindowHelper" -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+public class MgWindowHelper {
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+    public static bool FocusVisibleWindow(uint[] targetPids) {
+        var pidSet = new HashSet<uint>(targetPids);
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((hWnd, lParam) => {
+            uint pid;
+            GetWindowThreadProcessId(hWnd, out pid);
+            if (pidSet.Contains(pid) && IsWindowVisible(hWnd) && GetWindowTextLength(hWnd) > 0) {
+                found = hWnd;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+
+        if (found == IntPtr.Zero) return false;
+
+        if (IsIconic(found)) {
+            ShowWindow(found, 9); // SW_RESTORE
+        }
+        keybd_event(0x12, 0, 0, UIntPtr.Zero);
+        keybd_event(0x12, 0, 2, UIntPtr.Zero);
+        BringWindowToTop(found);
+        SetForegroundWindow(found);
+        return true;
+    }
+}
+"@ -ErrorAction SilentlyContinue
+        }
+
+        if ("MgWindowHelper" -as [type]) {
+            if ([MgWindowHelper]::FocusVisibleWindow($mainPids)) {
+                Write-Host "Focused existing Antigravity window for profile '$ProfileName'"
+                return $true
+            }
+        }
+    }
+
+    # No visible window found -> stuck/ghost background instance. Clean it up so a fresh launch succeeds.
+    Write-Host "Found hidden/stuck background instance for '$ProfileName' with no visible window. Cleaning up..."
+    foreach ($mp in $mainProcs) {
+        Stop-Process -Id $mp.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Milliseconds 400
+    $prefixBack = $ProfileDir.TrimEnd('\') + '\'
+    $prefixFwd = $ProfileDir.TrimEnd('\').Replace('\', '/') + '/'
+    $stragglers = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.ProcessId -ne $PID -and
+        $_.Name -ne "powershell.exe" -and
+        $_.CommandLine -and
+        ($_.CommandLine -like "*$prefixBack*" -or $_.CommandLine -like "*$prefixFwd*")
+    }
+    foreach ($sp in $stragglers) {
+        Stop-Process -Id $sp.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Milliseconds 200
+    foreach ($lf in @("lockfile", "code.lock")) {
+        $lp = Join-Path $UserDir $lf
+        if (Test-Path $lp) {
+            Remove-Item -Path $lp -Force -ErrorAction SilentlyContinue
+        }
+    }
+    return $false
+}
+
 function Invoke-LaunchProfile {
     param($PROFILE, $ArgsToForward)
     $PROFILE_DIR = "$BASE\$PROFILE"
@@ -181,18 +289,83 @@ function Invoke-LaunchProfile {
 
     Ensure-UserShellFolders $PROFILE_DIR
 
+    $userDir = "$PROFILE_DIR\AppData\Roaming\Antigravity"
+    if (Resolve-ExistingProfileInstance -ProfileName $PROFILE -ProfileDir $PROFILE_DIR -UserDir $userDir) {
+        return
+    }
+
     Write-Host "Launching Antigravity profile '$PROFILE'"
+
+    # Per-profile file-based token storage (bypasses the shared 'gemini:antigravity-unified'
+    # / 'gemini:antigravity' Windows Credential Manager entries so multiple profiles can run
+    # concurrently without overwriting each other's login).
+    # Set MULTIGRAVITY_LEGACY_CRED=1 to use the legacy Credential Manager swap instead.
+    $useLegacyCred = ($env:MULTIGRAVITY_LEGACY_CRED -eq "1")
+
+    # Swap the shared Credential Manager login only when legacy mode is explicitly requested
+    if ($useLegacyCred) { try {
+        $credScript = if ($PSScriptRoot -and (Test-Path "$PSScriptRoot\multigravity-cred.ps1")) {
+            "$PSScriptRoot\multigravity-cred.ps1"
+        } elseif (Test-Path "$($script:RealHome)\.local\bin\multigravity-cred.ps1") {
+            "$($script:RealHome)\.local\bin\multigravity-cred.ps1"
+        } else {
+            Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) "multigravity-cred.ps1"
+        }
+        if (Test-Path $credScript) {
+            . $credScript
+            Switch-ProfileCred $BASE $PROFILE
+        }
+    } catch { Write-Warning "Credential swap failed: $_" } }
     
-    # Launch Antigravity with isolated USERPROFILE
+    # Launch Antigravity with isolated profile environment (save & restore caller env)
+    $prevEnv = @{
+        USERPROFILE = $env:USERPROFILE
+        HOME        = $env:HOME
+        APPDATA     = $env:APPDATA
+        LOCALAPPDATA = $env:LOCALAPPDATA
+        AGY_CLI_FORCE_FILE_TOKEN_STORAGE = $env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE
+    }
     $env:USERPROFILE = $PROFILE_DIR
+    $env:HOME = $PROFILE_DIR
     $env:APPDATA = "$PROFILE_DIR\AppData\Roaming"
     $env:LOCALAPPDATA = "$PROFILE_DIR\AppData\Local"
-    
-    if ($ArgsToForward) {
-        Start-Process -FilePath $APP -ArgumentList $ArgsToForward
+    if (-not $useLegacyCred) {
+        $env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1"
     }
-    else {
-        Start-Process -FilePath $APP
+    
+    $launchArgs = @(
+        "--user-data-dir", "$PROFILE_DIR\AppData\Roaming\Antigravity",
+        "--extensions-dir", "$PROFILE_DIR\.antigravity\extensions"
+    )
+    if ($ArgsToForward) {
+        $launchArgs += $ArgsToForward
+    }
+    
+    # Clean up stale locks if a previous instance died
+    $userDir = "$PROFILE_DIR\AppData\Roaming\Antigravity"
+    $codeLock = Join-Path $userDir "code.lock"
+    if (Test-Path $codeLock) {
+        try {
+            $lockPid = [int](Get-Content $codeLock -Raw).Trim()
+            $proc = Get-Process -Id $lockPid -ErrorAction SilentlyContinue
+            if (-not $proc -or $proc.ProcessName -notlike "*Antigravity*") {
+                Remove-Item -Path $codeLock -Force -ErrorAction SilentlyContinue
+            }
+        } catch {
+            Remove-Item -Path $codeLock -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    try {
+        Start-Process -FilePath $APP -ArgumentList $launchArgs
+    } finally {
+        foreach ($k in $prevEnv.Keys) {
+            if ($null -eq $prevEnv[$k]) {
+                Remove-Item "Env:$k" -ErrorAction SilentlyContinue
+            } else {
+                Set-Item "Env:$k" $prevEnv[$k]
+            }
+        }
     }
 }
 
@@ -220,19 +393,19 @@ function Invoke-ListProfiles {
 function Invoke-CreateShortcut {
     param($PROFILE)
     $APP_NAME = "Multigravity $PROFILE"
-    $SHORTCUT_PATH = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\$APP_NAME.lnk"
+    $SHORTCUT_PATH = "$($script:RealAppData)\Microsoft\Windows\Start Menu\Programs\$APP_NAME.lnk"
     
-    $SCRIPT_PATH = $MyInvocation.MyCommand.Path
+    $SCRIPT_PATH = $PSCommandPath
     # If script path is empty (e.g. running from prompt), try to find it
     if ([string]::IsNullOrEmpty($SCRIPT_PATH)) {
         $cmdObj = Get-Command multigravity -ErrorAction SilentlyContinue
         if ($cmdObj) { $SCRIPT_PATH = $cmdObj.Source }
     }
     if ([string]::IsNullOrEmpty($SCRIPT_PATH)) {
-        if (Test-Path "$env:USERPROFILE\.local\bin\multigravity.cmd") {
-            $SCRIPT_PATH = "$env:USERPROFILE\.local\bin\multigravity.cmd"
-        } elseif (Test-Path "$env:USERPROFILE\.local\bin\multigravity.ps1") {
-            $SCRIPT_PATH = "$env:USERPROFILE\.local\bin\multigravity.ps1"
+        if (Test-Path "$($script:RealHome)\.local\bin\multigravity.cmd") {
+            $SCRIPT_PATH = "$($script:RealHome)\.local\bin\multigravity.cmd"
+        } elseif (Test-Path "$($script:RealHome)\.local\bin\multigravity.ps1") {
+            $SCRIPT_PATH = "$($script:RealHome)\.local\bin\multigravity.ps1"
         }
     }
     
@@ -315,7 +488,7 @@ function Invoke-DeleteProfile {
         try {
             Remove-Item -Recurse -Force $PROFILE_DIR -ErrorAction Stop
             
-            $SHORTCUT_PATH = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Multigravity $PROFILE.lnk"
+            $SHORTCUT_PATH = "$($script:RealAppData)\Microsoft\Windows\Start Menu\Programs\Multigravity $PROFILE.lnk"
             if (Test-Path $SHORTCUT_PATH) {
                 Remove-Item -Force $SHORTCUT_PATH
                 Write-Host "Removed shortcut: $SHORTCUT_PATH"
@@ -350,7 +523,7 @@ function Invoke-RenameProfile {
 
     Rename-Item -Path $OLD_DIR -NewName $NEW
 
-    $OLD_SHORTCUT = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Multigravity $OLD.lnk"
+    $OLD_SHORTCUT = "$($script:RealAppData)\Microsoft\Windows\Start Menu\Programs\Multigravity $OLD.lnk"
     if (Test-Path $OLD_SHORTCUT) {
         Remove-Item -Force $OLD_SHORTCUT
         Invoke-CreateShortcut $NEW
